@@ -5897,7 +5897,22 @@ function setupIPC() {
         }
       }
       const startedAt = Date.now();
-      const pending = { url, fileName: display, roughName: Boolean(options.roughName), webContentsId: sender.webContents.id, startedAt };
+      // 关键：用嗅探到该URL的标签页webContents发起下载——它的分区session带有该站点的登录Cookie；
+      // 用主窗口session发起会因为缺Cookie被CDN防盗链拒绝(返回.htm)
+      let targetWC = sender.webContents;
+      let usedTab = false;
+      outer: for (const [tabId, items] of globalState.mediaUrls) {
+        if ((items || []).some(m => m && m.url === url)) {
+          const tab = globalState.tabs.get(tabId);
+          if (tab && tab.webContents && !tab.webContents.isDestroyed()) {
+            targetWC = tab.webContents;
+            usedTab = true;
+          }
+          break outer;
+        }
+      }
+      addLog('DOWNLOAD', '嗅探单下载-会话', usedTab ? '使用嗅探标签页session(带Cookie)' : '使用主窗口session(兜底)');
+      const pending = { url, fileName: display, roughName: Boolean(options.roughName), webContentsId: targetWC.id, startedAt };
       pendingMediaDownloads.set(url, pending);
       // 如果URL是HTTP，同时注册HTTPS版本作为pending key，防止Chromium自动升级导致匹配失败
       if (url.startsWith('http://')) {
@@ -5909,7 +5924,7 @@ function setupIPC() {
         downloadOptions.headers = { Referer: options.referer };
         addLog('DOWNLOAD', '嗅探单下载-带Referer', String(options.referer).slice(0, 120));
       }
-      sender.webContents.downloadURL(url, downloadOptions);
+      targetWC.downloadURL(url, downloadOptions);
       addLog('DOWNLOAD', '嗅探单下载-发起', `${display} [${url}]`);
       return { success: true, url, fileName };
     } catch (error) {
@@ -5922,10 +5937,11 @@ function setupIPC() {
     if (!sender || sender.isDestroyed()) return { success: false, error: '主窗口不存在' };
     const list = Array.isArray(mediaList) ? mediaList : [];
 
-    // 先清理已暂停或已失败的旧媒体下载项，避免阻碍重新下载
+    // 先清理已暂停/已失败/卡死(60秒仍0字节)的旧媒体下载项，避免阻碍重新下载
     const mediaUrls = new Set(list.map(m => m && m.url).filter(Boolean));
     for (const [downloadId, info] of globalState.downloads) {
-      if (info.category === 'media' && mediaUrls.has(info.mediaUrl) && (info.paused || info.state === 'cancelled' || info.state === 'interrupted')) {
+      const isStuckZeroByte = info.state === 'progressing' && (info.receivedBytes || 0) === 0 && info.startTime && (Date.now() - info.startTime > 60 * 1000);
+      if (info.category === 'media' && mediaUrls.has(info.mediaUrl) && (info.paused || info.state === 'cancelled' || info.state === 'interrupted' || isStuckZeroByte)) {
         const oldItem = downloadItems.get(downloadId);
         if (oldItem) {
           try { oldItem.cancel(); } catch (e) {}
@@ -5947,7 +5963,21 @@ function setupIPC() {
       const url = normalizeMediaDownloadUrl(media.url);
       addLog('DOWNLOAD', `准备下载(${count + 1}/${list.length})`, `${media.title || getFileNameFromUrl(media.url)} [${url}]`);
       await new Promise(resolve => {
-        const pending = { url: media.url, fileName: media.title || getFileNameFromUrl(media.url), roughName: Boolean(options.roughName), webContentsId: sender.webContents.id, startedAt: Date.now() };
+        // 优先用嗅探到该URL的标签页webContents发起（带其session的登录Cookie）
+        let bulkWC = sender.webContents;
+        if (media.tabId) {
+          const tab = globalState.tabs.get(media.tabId);
+          if (tab && tab.webContents && !tab.webContents.isDestroyed()) bulkWC = tab.webContents;
+        } else {
+          outerBulk: for (const [tabId, items] of globalState.mediaUrls) {
+            if ((items || []).some(m => m && m.url === media.url)) {
+              const tab = globalState.tabs.get(tabId);
+              if (tab && tab.webContents && !tab.webContents.isDestroyed()) bulkWC = tab.webContents;
+              break outerBulk;
+            }
+          }
+        }
+        const pending = { url: media.url, fileName: media.title || getFileNameFromUrl(media.url), roughName: Boolean(options.roughName), webContentsId: bulkWC.id, startedAt: Date.now() };
         pendingMediaDownloads.set(media.url, pending);
         // 如果URL是HTTP，也注册HTTPS版本作为pending key，防止Chromium自动升级导致匹配失败
         if (typeof media.url === 'string' && media.url.startsWith('http://')) {
@@ -5958,7 +5988,7 @@ function setupIPC() {
         if (options.referer && typeof options.referer === 'string') {
           bulkDownloadOptions.headers = { Referer: options.referer };
         }
-        sender.webContents.downloadURL(media.url, bulkDownloadOptions);
+        bulkWC.downloadURL(media.url, bulkDownloadOptions);
         count++;
         setTimeout(resolve, 400);
       });
