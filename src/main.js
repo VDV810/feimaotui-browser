@@ -5904,7 +5904,12 @@ function setupIPC() {
         const httpsUrl = url.replace(/^http:\/\//, 'https://');
         pendingMediaDownloads.set(httpsUrl, { ...pending, url: httpsUrl });
       }
-      sender.webContents.downloadURL(url);
+      const downloadOptions = {};
+      if (options.referer && typeof options.referer === 'string') {
+        downloadOptions.headers = { Referer: options.referer };
+        addLog('DOWNLOAD', '嗅探单下载-带Referer', String(options.referer).slice(0, 120));
+      }
+      sender.webContents.downloadURL(url, downloadOptions);
       addLog('DOWNLOAD', '嗅探单下载-发起', `${display} [${url}]`);
       return { success: true, url, fileName };
     } catch (error) {
@@ -5949,7 +5954,11 @@ function setupIPC() {
           const httpsUrl = media.url.replace(/^http:\/\//, 'https://');
           pendingMediaDownloads.set(httpsUrl, { ...pending, url: httpsUrl });
         }
-        sender.webContents.downloadURL(media.url);
+        const bulkDownloadOptions = {};
+        if (options.referer && typeof options.referer === 'string') {
+          bulkDownloadOptions.headers = { Referer: options.referer };
+        }
+        sender.webContents.downloadURL(media.url, bulkDownloadOptions);
         count++;
         setTimeout(resolve, 400);
       });

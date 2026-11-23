@@ -2421,6 +2421,12 @@ async function clearDownloadRecords() {
     }
 }
 
+// 获取当前活动标签页地址（用作嗅探下载的Referer，绕过CDN防盗链）
+function getActiveTabReferer() {
+    const tab = appState.tabs.get(appState.activeTabId);
+    return tab && tab.url ? tab.url : '';
+}
+
 // 下载媒体
 async function downloadMedia(url, fileName) {
     try {
@@ -2430,7 +2436,7 @@ async function downloadMedia(url, fileName) {
             alert('媒体下载失败：URL为空');
             return;
         }
-        const result = await window.electronAPI.downloadMedia(url, fileName, { roughName: appState.mediaRoughNaming });
+        const result = await window.electronAPI.downloadMedia(url, fileName, { roughName: appState.mediaRoughNaming, referer: getActiveTabReferer() });
         if (result.success) {
             console.log(`[嗅探下载] 已发起下载: ${fileName || url}`);
         } else {
@@ -2460,7 +2466,7 @@ async function downloadAllMedia() {
             alert('所有视频都已下载');
             return;
         }
-        const result = await window.electronAPI.downloadMediaList(undownloaded, { roughName: appState.mediaRoughNaming });
+        const result = await window.electronAPI.downloadMediaList(undownloaded, { roughName: appState.mediaRoughNaming, referer: getActiveTabReferer() });
         if (!result || !result.success) {
             alert(`一键下载失败：${result && result.error ? result.error : '未知错误'}`);
         }
