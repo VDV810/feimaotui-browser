@@ -2424,14 +2424,22 @@ async function clearDownloadRecords() {
 // 下载媒体
 async function downloadMedia(url, fileName) {
     try {
+        console.log(`[嗅探下载] 点击下载: ${fileName || ''} ${url ? url.slice(0, 120) : '(URL为空)'}`);
+        if (!url) {
+            console.error('[嗅探下载] 失败: 媒体URL为空');
+            alert('媒体下载失败：URL为空');
+            return;
+        }
         const result = await window.electronAPI.downloadMedia(url, fileName, { roughName: appState.mediaRoughNaming });
         if (result.success) {
-            console.log('媒体下载已开始:', url);
+            console.log(`[嗅探下载] 已发起下载: ${fileName || url}`);
         } else {
+            console.error(`[嗅探下载] 失败: ${result.error}`);
             alert(`媒体下载失败：${result.error}`);
         }
     } catch (error) {
-        console.error('下载媒体失败:', error);
+        console.error(`[嗅探下载] 异常: ${error.message}`);
+        alert(`媒体下载失败：${error.message}`);
     }
 }
 

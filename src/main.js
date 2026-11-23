@@ -5878,12 +5878,37 @@ function setupIPC() {
     try {
       const sender = BrowserWindow.fromWebContents(event.sender);
       if (!sender || sender.isDestroyed()) throw new Error('主窗口不存在');
-      pendingMediaDownloads.set(url, { url, fileName: fileName || getFileNameFromUrl(url), roughName: Boolean(options.roughName), webContentsId: sender.webContents.id, startedAt: Date.now() });
+      if (!url || typeof url !== 'string') {
+        addLog('DOWNLOAD', '嗅探单下载失败', 'URL为空');
+        return { success: false, error: 'URL为空' };
+      }
+      const display = fileName || getFileNameFromUrl(url);
+      // 先清理该URL已暂停/已失败/已取消/卡死(60秒仍0字节)的旧媒体下载项，避免僵尸记录阻碍重新下载
+      for (const [downloadId, info] of globalState.downloads) {
+        const isStuckZeroByte = info.state === 'progressing' && (info.receivedBytes || 0) === 0 && info.startTime && (Date.now() - info.startTime > 60 * 1000);
+        if (info.category === 'media' && info.mediaUrl === url && (info.paused || info.state === 'cancelled' || info.state === 'interrupted' || isStuckZeroByte)) {
+          const oldItem = downloadItems.get(downloadId);
+          if (oldItem) {
+            try { oldItem.cancel(); } catch (e) {}
+          }
+          downloadItems.delete(downloadId);
+          globalState.downloads.delete(downloadId);
+          addLog('DOWNLOAD', '嗅探单下载-清理旧记录', `${display} [${info.state}]`);
+        }
+      }
+      const startedAt = Date.now();
+      const pending = { url, fileName: display, roughName: Boolean(options.roughName), webContentsId: sender.webContents.id, startedAt };
+      pendingMediaDownloads.set(url, pending);
+      // 如果URL是HTTP，同时注册HTTPS版本作为pending key，防止Chromium自动升级导致匹配失败
+      if (url.startsWith('http://')) {
+        const httpsUrl = url.replace(/^http:\/\//, 'https://');
+        pendingMediaDownloads.set(httpsUrl, { ...pending, url: httpsUrl });
+      }
       sender.webContents.downloadURL(url);
-      addLog('DOWNLOAD', '开始媒体下载', fileName || url);
+      addLog('DOWNLOAD', '嗅探单下载-发起', `${display} [${url}]`);
       return { success: true, url, fileName };
     } catch (error) {
-      addLog('DOWNLOAD', '媒体下载失败', error.message);
+      addLog('DOWNLOAD', '嗅探单下载失败', error.message);
       return { success: false, error: error.message };
     }
   });
