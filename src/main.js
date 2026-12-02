@@ -63,7 +63,7 @@ app.commandLine.appendSwitch('enable-features', 'CSSContainerQueries,CSSLayers,C
 app.commandLine.appendSwitch('enable-blink-features', 'CSSContainerQueries,CSSLayers,CSSHasPseudoClass');
 // 禁用 Private Network Access 限制，允许公网页面访问本地网络（微信客户端检测需要）
 // Chromium 148 需要禁用更多 PNA 相关特性
-app.commandLine.appendSwitch('disable-features', 'IsolateOrigins,site-per-process,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,PrivateNetworkAccessRespectPreflightResults,PrivateNetworkAccess,PrivateNetworkAccessForWorkers,PrivateNetworkAccessForIframes');
+app.commandLine.appendSwitch('disable-features', 'IsolateOrigins,site-per-process,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,PrivateNetworkAccessRespectPreflightResults,PrivateNetworkAccess,PrivateNetworkAccessForWorkers,PrivateNetworkAccessForIframes,ThirdPartyCookieDeprecation,TrackingProtection3pcd,ThirdPartyStoragePartitioning');
 app.commandLine.appendSwitch('disable-web-security');
 app.commandLine.appendSwitch('allow-insecure-localhost');
 app.commandLine.appendSwitch('allow-running-insecure-content');
@@ -2070,6 +2070,10 @@ function injectWxCompatibilityScript(webContents, pageUrl) {
   if (pageUrl.indexOf('sso.e.qq.com') !== -1 || pageUrl.indexOf('open.weixin.qq.com') !== -1) {
     needsInject = false;
   }
+  // 微信小店后台(store.weixin.qq.com)自身有完整扫码登录，注入 monkey-patch 会干扰其 XHR/fetch，直接跳过
+  if (pageUrl.indexOf('store.weixin.qq.com') !== -1) {
+    needsInject = false;
+  }
 
   if (!needsInject) return;
 
@@ -2156,6 +2160,18 @@ function injectWxCompatibilityScript(webContents, pageUrl) {
 // ==================== 会话设置 ====================
 function setupSessionHandlersForPartition(sess, partitionLabel) {
   const label = partitionLabel || 'default';
+
+  // 微信小店登录排障：记录 *.weixin.qq.com 的 Cookie 变化（扫码登录是否成功落 Cookie 一目了然）
+  try {
+    sess.cookies.on('changed', (event, cookie, cause, removed) => {
+      try {
+        const d = String((cookie && cookie.domain) || '');
+        if (d.indexOf('weixin.qq.com') === -1) return;
+        addLog('COOKIE', removed ? 'Cookie已删除' : 'Cookie已写入',
+          `${d} ${cookie.name} cause=${cause}${cookie.sameSite ? ' sameSite=' + cookie.sameSite : ''}`);
+      } catch (e) {}
+    });
+  } catch (e) {}
 
   // ==================== PNA权限放行：允许所有私网访问请求（微信登录需要） ====================
   // Chromium 148+ 的 Private Network Access 限制会阻止iframe访问localhost.weixin.qq.com
@@ -2976,6 +2992,21 @@ function createTab(url = null, options = {}) {
     tab.title = view.webContents.getTitle() || tab.url;
     tab.url = view.webContents.getURL();
     addLog('TAB', '页面加载完成', `${tab.title} | ${tab.url}`);
+    // 微信小店后台：未登录时站点会停在“登录超时”死页，自动跳转到扫码登录页
+    if (tab.url.indexOf('store.weixin.qq.com/shop') !== -1
+      && tab.url.indexOf('redirect_url') === -1
+      && tab.url.indexOf('/login') === -1
+      && !tab.wxShopAutoLoginJumped) {
+      view.webContents.executeJavaScript('document.body ? document.body.innerText.indexOf("登录超时") !== -1 : false')
+        .then((isTimeoutPage) => {
+          if (!isTimeoutPage || view.webContents.isDestroyed() || tab.wxShopAutoLoginJumped) return;
+          tab.wxShopAutoLoginJumped = true;
+          const loginUrl = 'https://store.weixin.qq.com/shop?redirect_url=' + encodeURIComponent(new URL(tab.url).pathname);
+          addLog('TAB', '微信小店未登录，自动跳转扫码登录页', tab.url);
+          view.webContents.loadURL(loginUrl);
+        })
+        .catch(() => {});
+    }
     notifyTabUpdate(tabId, { title: tab.title, url: tab.url });
     addToHistory(tab.url, tab.title);
     // 使用保存的缩放级别，不再强制重置
