@@ -150,10 +150,21 @@ function isWxShopDebugUrl(url) {
   );
 }
 
+// 小店CDN异常标记：mmec.wxqcloud.qq.com.cn 的资源出现 >=500 响应时置位。
+// 实测（2026-12-02）：磁盘缓存把一次 514 错误响应连同其缓存头一起存了下来，
+// 之后每次加载都直接命中缓存里的错误页 → 小店所有 JS/CSS 加载失败 → 页面全白；
+// 同机直连/干净环境都是 200，clearCache() 后立即恢复 200。故检测到即清缓存自愈。
+let wxShopCdnBrokenPending = false;
+
 // 从 Cookie 头/对象生成"名字=值前6位"的摘要（避免把完整票据写进日志）
 function summarizeCookiePairs(pairs) {
   return (pairs || []).map(p => p.replace(/=.*$/, m => '=' + String(m.slice(1 + m.indexOf('='))).slice(0, 6) + '…')).join('; ');
 }
+
+// 【重要结论（2026-12-02 实测）】store.weixin.qq.com 域里的 user_token=b_0000…、compass_*、biz_* 等
+// Cookie 起初被怀疑是"广告/SSO污染的伪登录票据"，但清掉磁盘缓存里的 514 毒条目后，带着这些 Cookie
+// 小店全部业务接口返回 200 并进入 #/dashboard——它们（至少部分）就是小店自己的登录票据！
+// 因此恢复逻辑绝不能自动删除任何 Cookie；若未来确认某条 Cookie 确属污染，需先人工核对再处理。
 
 // ==================== 微信 Edge CDP 代理 ====================
 // 背景（实测结论，2026-07-26）：
@@ -2411,11 +2422,15 @@ function setupSessionHandlersForPartition(sess, partitionLabel) {
   // onBeforeSendHeaders: Range请求媒体嗅探 + 伪装Sec-CH-UA头
   sess.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
     const requestHeaders = details.requestHeaders || {};
-    // 微信小店诊断：记录发给小店的主帧请求带了哪些 Cookie（站点认票据全靠它们）
-    if (details.resourceType === 'mainFrame' && isWxShopDebugUrl(details.url)) {
+    // 微信小店诊断：记录发给小店/其CDN的请求带了哪些 Cookie（站点认票据全靠它们；
+    // 实测 mmec.wxqcloud.qq.com.cn 的静态资源在应用内返回514而直连200，需要看它收到什么头）
+    if ((details.resourceType === 'mainFrame'
+        || details.url.indexOf('mmec.wxqcloud') !== -1
+        || details.url.indexOf('shop-faas') !== -1)
+      && isWxShopDebugUrl(details.url)) {
       const cookieHeader = requestHeaders.Cookie || requestHeaders.cookie || '';
       const pairs = cookieHeader ? cookieHeader.split('; ').filter(Boolean) : [];
-      wxShopLog('请求头', `[${label}] ${details.method} ${details.url.substring(0, 120)} | Cookie ${pairs.length}个: ${summarizeCookiePairs(pairs) || '无'}`);
+      wxShopLog('请求头', `[${label}] ${details.resourceType} ${details.method} ${details.url.substring(0, 120)} | Cookie ${pairs.length}个: ${summarizeCookiePairs(pairs) || '无'} | UA=${String(requestHeaders['User-Agent'] || requestHeaders['user-agent'] || '').substring(0, 60)}`);
     }
     const rangeHeader = requestHeaders.Range || requestHeaders.range;
     if (rangeHeader && isLikelyMediaRequest(details.url, requestHeaders)) {
@@ -2483,6 +2498,11 @@ function setupSessionHandlersForPartition(sess, partitionLabel) {
         || details.url.indexOf('mmecnodelogin') !== -1
         || details.statusCode !== 200)) {
       wxShopLog('请求完成', `[${label}] ${details.statusCode} ${details.method} ${details.url.substring(0, 160)}`);
+    }
+    // 小店CDN资源出现服务端错误（如缓存中毒的514）→ 置位自愈标记
+    if (details.url.indexOf('mmec.wxqcloud') !== -1 && details.statusCode >= 500) {
+      wxShopCdnBrokenPending = true;
+      wxShopLog('CDN异常标记', `状态${details.statusCode} ${details.url.substring(0, 140)}`);
     }
     if (details.statusCode !== 200) return;
     const url = details.url;
@@ -3085,27 +3105,73 @@ function createTab(url = null, options = {}) {
     addLog('TAB', '页面加载完成', `${tab.title} | ${tab.url}`);
     // 微信小店后台：未登录/登录失效时，站点把业务页渲染成只剩页头的空白壳页
     // （/shop/promotion/、/shop/home、/shop/login 全是壳，壳内文字被样式隐藏，肉眼看就是白屏）。
-    // 实测唯一能出扫码登录页的入口是 https://store.weixin.qq.com/shop；
-    // 但会话里存有失效票据时 /shop 会被弹回壳页，所以先执行站点自己的“退出登录”清理
-    // （logout 接口 + 清本域 localStorage/sessionStorage）再进登录页。每标签最多尝试3次防死循环。
+    // 实测排序后的恢复手段（全部无破坏，绝不动任何 Cookie——小店自己的登录票据也在这些 Cookie 里）：
+    //   ① CDN缓存自愈：小店静态资源出现>=500（磁盘缓存把错误页连同缓存头存了下来）→ 清HTTP缓存原地刷新；
+    //   ② 壳页 → 直接去 /shop（已登录时站点会自动送回后台）；
+    //   ③ 仍壳页 → logout接口+清本域 localStorage/sessionStorage 后再去 /shop；
+    //   ④ 仍壳页 → 去根路径 /（实测直接出二维码）。
+    // 每标签最多尝试3次防死循环；冷却期内被导航打断时安排定时重探，保证恢复流程一定能走完。
     // 所有探测与动作都会写入 wxshop.log（见 wxShopLog）。
-    const isWxShopPage = tab.url.indexOf('store.weixin.qq.com/shop') !== -1;
-    const isWxShopLoginEntry = /^https?:\/\/store\.weixin\.qq\.com\/(?:shop\/?)?(?:[?#]|$)/.test(tab.url);
-    const wxShopTry = tab.wxShopLoginAttempts || 0;
-    if (isWxShopPage) {
-      wxShopLog('加载完成', `${isWxShopLoginEntry ? '登录入口' : '业务页'} ${tab.url} | 已尝试${wxShopTry}/3`);
-    }
-    if (isWxShopPage && !isWxShopLoginEntry && wxShopTry < 3
-      && Date.now() - (tab.wxShopLoginAttemptAt || 0) > 5000) {
+    const wxShopRecovery = () => {
+      if (view.webContents.isDestroyed()) return;
+      const nowUrl = view.webContents.getURL();
+      const isWxShopPage = nowUrl.indexOf('store.weixin.qq.com/shop') !== -1;
+      const isWxShopLoginEntry = /^https?:\/\/store\.weixin\.qq\.com\/(?:shop\/?)?(?:[?#]|$)/.test(nowUrl);
+      const wxShopTry = tab.wxShopLoginAttempts || 0;
+      if (isWxShopPage) {
+        wxShopLog('加载完成', `${isWxShopLoginEntry ? '登录入口' : '业务页'} ${nowUrl} | 已尝试${wxShopTry}/3`);
+      }
+      if (!isWxShopPage || isWxShopLoginEntry) {
+        // 登录入口页：顺手确认二维码真的渲染出来了（后续排查"扫码页也是白的"用）
+        if (isWxShopPage && isWxShopLoginEntry) {
+          view.webContents.executeJavaScript(`(() => ({ qr: Array.from(document.images).some(i => i.naturalWidth >= 300), imgs: document.images.length }))()`)
+            .then((r) => wxShopLog('登录页检测', `二维码图=${r && r.qr} 图片数=${r && r.imgs}`))
+            .catch(() => {});
+        }
+        return;
+      }
+      if (wxShopTry >= 3) {
+        if (!tab.wxShopGaveUpLogged) {
+          tab.wxShopGaveUpLogged = true;
+          wxShopLog('放弃自动恢复', `3次尝试后仍是壳页，请把 wxshop.log 发给开发者 | ${nowUrl}`);
+        }
+        return;
+      }
+      // CDN缓存自愈优先：小店静态资源出现过 >=500（缓存里存着错误页）→ 清缓存后原地刷新
+      if (wxShopCdnBrokenPending) {
+        wxShopCdnBrokenPending = false;
+        wxShopLog('CDN缓存自愈', '检测到小店静态资源异常响应，清空HTTP缓存后刷新当前页');
+        Promise.resolve(view.webContents.session.clearCache())
+          .catch(() => {})
+          .then(() => {
+            setTimeout(() => {
+              if (!view.webContents.isDestroyed()) {
+                view.webContents.loadURL(nowUrl).catch((e) => wxShopLog('CDN缓存自愈刷新失败', e.message));
+              }
+            }, 200);
+          });
+        return;
+      }
+      if (Date.now() - (tab.wxShopLoginAttemptAt || 0) <= 5000) {
+        // 冷却期内（可能刚被启动自动刷新等打断）：安排冷却结束后再探一次
+        if (!tab.wxShopRetryTimer) {
+          tab.wxShopRetryTimer = setTimeout(() => {
+            tab.wxShopRetryTimer = null;
+            wxShopRecovery();
+          }, 6500);
+        }
+        return;
+      }
       const probeWxShop = () => view.webContents.executeJavaScript(
         `(() => { const b = document.body; const t = b ? (b.innerText || '') : ''; return { timeout: t.indexOf('登录超时') !== -1, len: t.trim().length, nodes: b ? b.querySelectorAll('*').length : 0, imgs: b ? b.querySelectorAll('img').length : 0, iframes: document.querySelectorAll('iframe').length, htmlLen: document.documentElement.outerHTML.length, text: t.trim().slice(0, 300) }; })()`
       );
-      // 壳页特征：明说登录超时，或"文字少 + 节点少 + 无图片无 iframe"
-      // （正常登录后的后台页面节点数以千计；二维码登录页本身有二维码图且属于入口，不会进这里）
-      const isWxShopDeadPage = (r) => !!r && (r.timeout || (r.len < 400 && r.nodes < 600 && r.imgs === 0 && r.iframes === 0));
+      // 壳页特征：明说登录超时，或"文字少 + 节点少 + 无 iframe"
+      // （正常登录后的后台页面节点数以千计；实测壳页可以有10张头部logo图，所以不能拿图片数做条件；
+      //  二维码登录页本身是入口，不会进这里）
+      const isWxShopDeadPage = (r) => !!r && (r.timeout || (r.len < 200 && r.nodes < 600 && r.iframes === 0));
       probeWxShop()
         .then((first) => {
-          wxShopLog('壳页探测1', `${tab.url} | ${JSON.stringify(first)}`);
+          wxShopLog('壳页探测1', `${nowUrl} | ${JSON.stringify(first)}`);
           if (!isWxShopDeadPage(first)) return;
           // 二次确认，避开页面渲染中的瞬时空白
           setTimeout(() => {
@@ -3123,38 +3189,53 @@ function createTab(url = null, options = {}) {
                     wxShopLog('尝试前Cookie', `第${tab.wxShopLoginAttempts}次 | ${rel.map(c => `${c.domain}|${c.name}=${String(c.value).slice(0, 6)}…${c.expirationDate ? '持久' : '会话'}`).join(' ; ') || '无'}`);
                   })
                   .catch(() => {});
-                addLog('TAB', '微信小店壳页，重置登录态后进扫码登录页', `第${tab.wxShopLoginAttempts}次 | ${second.len}字/${second.nodes}节点 | ${tab.url}`);
-                // 站点自己的“登录”按钮走的就是 logout 接口 → 扫码页，这里原样复刻，并记录结果
-                view.webContents.executeJavaScript(
-                  `(async () => { const out = { logout: '未发', lsKeys: [], ssKeys: [] }; try { const r = await fetch('/shop-faas/mmecnodelogin/logout?token=&lang=zh_CN', { method: 'POST', credentials: 'include' }); out.logout = r.status; } catch (e) { out.logout = 'ERR:' + e.message; } try { out.lsKeys = Object.keys(localStorage); out.ssKeys = Object.keys(sessionStorage); } catch (e) {} try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} return out; })()`
-                ).then((res) => {
-                  wxShopLog('重置登录态', `第${tab.wxShopLoginAttempts}次 | logout=${res && res.logout} | localStorage键[${(res && res.lsKeys || []).join(',')}|${(res && res.ssKeys || []).length}个session] 已清空`);
-                }).catch((e) => {
-                  wxShopLog('重置登录态', `第${tab.wxShopLoginAttempts}次 | 执行失败: ${e.message}`);
-                }).then(() => {
-                  // 第3次（最后一次）仍失败，说明可能是 store 域的失效 Cookie 在作怪，
-                  // 只清 host 为 store.weixin.qq.com 的 Cookie（不动 .weixin.qq.com，避免登出公众号平台等其他微信服务）
-                  const clearShopCookies = (tab.wxShopLoginAttempts >= 3)
-                    ? Promise.resolve(view.webContents.session.cookies.get({})).then((all) => Promise.all(all
-                        .filter((c) => c.domain === 'store.weixin.qq.com')
-                        .map((c) => view.webContents.session.cookies.remove({ url: 'https://store.weixin.qq.com' + (c.path || '/'), name: c.name }).catch(() => {}))))
-                      .then((removed) => { wxShopLog('清小店Cookie', `已删除 ${Array.isArray(removed) ? removed.filter(Boolean).length : '?'} 条 store.weixin.qq.com 域 Cookie`); })
+                addLog('TAB', '微信小店壳页，自动恢复', `第${tab.wxShopLoginAttempts}次 | ${second.len}字/${second.nodes}节点 | ${nowUrl}`);
+                // ★ 实测教训（2026-12-02）：store.weixin.qq.com 域里的 user_token/compass_* 等 Cookie
+                //   很可能就是小店自己的登录票据（清缓存后带这些 Cookie 全部接口 200、进 #/dashboard），
+                //   绝不能自动删除！恢复阶梯全部无破坏：
+                //   第1次 直接去 /shop（已登录时站点会自动送回后台）；
+                //   第2次 先 POST logout + 清本域 localStorage/sessionStorage 再去 /shop；
+                //   第3次 去根路径 /（实测同样直接出二维码）。
+                const goShopLogin = (target, preScript) => {
+                  const run = preScript
+                    ? view.webContents.executeJavaScript(preScript).then((res) => {
+                        wxShopLog('重置登录态', `第${tab.wxShopLoginAttempts}次 | logout=${res && res.logout} | 已清空本域 localStorage(${(res && res.lsKeys || []).length}键)/sessionStorage(${(res && res.ssKeys || []).length}键)`);
+                      }).catch((e) => {
+                        wxShopLog('重置登录态', `第${tab.wxShopLoginAttempts}次 | 执行失败: ${e.message}`);
+                      })
                     : Promise.resolve();
-                  clearShopCookies.catch(() => {}).then(() => {
+                  run.catch(() => {}).then(() => {
                     setTimeout(() => {
                       if (!view.webContents.isDestroyed()) {
-                        wxShopLog('前往登录页', `第${tab.wxShopLoginAttempts}次 -> https://store.weixin.qq.com/shop`);
-                        view.webContents.loadURL('https://store.weixin.qq.com/shop').catch((e) => wxShopLog('前往登录页失败', e.message));
+                        wxShopLog('前往登录页', `第${tab.wxShopLoginAttempts}次 -> ${target}`);
+                        view.webContents.loadURL(target).catch((e) => wxShopLog('前往登录页失败', e.message));
                       }
                     }, 300);
                   });
-                });
+                };
+                const attempt = tab.wxShopLoginAttempts;
+                if (attempt === 1) {
+                  goShopLogin('https://store.weixin.qq.com/shop', null);
+                } else if (attempt === 2) {
+                  goShopLogin('https://store.weixin.qq.com/shop',
+                    `(async () => { const out = { logout: '未发', lsKeys: [], ssKeys: [] }; try { const r = await fetch('/shop-faas/mmecnodelogin/logout?token=&lang=zh_CN', { method: 'POST', credentials: 'include' }); out.logout = r.status; } catch (e) { out.logout = 'ERR:' + e.message; } try { out.lsKeys = Object.keys(localStorage); out.ssKeys = Object.keys(sessionStorage); } catch (e) {} try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} return out; })()`);
+                } else {
+                  goShopLogin('https://store.weixin.qq.com/', null);
+                }
+                // 若这次导航又被打断/仍落在壳页，定时器保证冷却结束后自动再探
+                if (!tab.wxShopRetryTimer) {
+                  tab.wxShopRetryTimer = setTimeout(() => {
+                    tab.wxShopRetryTimer = null;
+                    wxShopRecovery();
+                  }, 7000);
+                }
               })
               .catch((e) => wxShopLog('壳页探测2失败', e.message));
           }, 1200);
         })
         .catch((e) => wxShopLog('壳页探测1失败', e.message));
-    }
+    };
+    wxShopRecovery();
     notifyTabUpdate(tabId, { title: tab.title, url: tab.url });
     addToHistory(tab.url, tab.title);
     // 使用保存的缩放级别，不再强制重置
