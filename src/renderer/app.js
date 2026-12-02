@@ -86,6 +86,8 @@ const elements = {
     adblockCheckbox: document.getElementById('adblockCheckbox'),
     darkModeCheckbox: document.getElementById('darkModeCheckbox'),
     selectDownloadPathBtn: document.getElementById('selectDownloadPathBtn'),
+    downloadPanelSettingBtn: document.getElementById('downloadPanelSettingBtn'),
+    mediaPanelSettingBtn: document.getElementById('mediaPanelSettingBtn'),
     clearHistoryBtn: document.getElementById('clearHistoryBtn'),
     customAdRulesList: document.getElementById('customAdRulesList'),
     clearAllAdRulesBtn: document.getElementById('clearAllAdRulesBtn'),
@@ -412,14 +414,27 @@ function setupEventListeners() {
         elements.fontSizeRange.addEventListener('change', updateSettings);
     }
 
-    if (elements.selectDownloadPathBtn) {
-        elements.selectDownloadPathBtn.addEventListener('click', async () => {
+    // 选择保存文件夹（设置面板按钮 + 下载管理/媒体嗅探面板小齿轮共用）
+    async function chooseDownloadPath() {
+        try {
             const path = await window.electronAPI.selectDownloadPath();
             if (path) {
-                elements.downloadPathInput.value = path;
-                updateSettings();
+                if (elements.downloadPathInput) elements.downloadPathInput.value = path;
+                await updateSettings();
+                console.log(`[下载目录] 已设置保存文件夹: ${path}`);
             }
-        });
+        } catch (error) {
+            console.error('选择保存文件夹失败:', error);
+        }
+    }
+    if (elements.selectDownloadPathBtn) {
+        elements.selectDownloadPathBtn.addEventListener('click', chooseDownloadPath);
+    }
+    if (elements.downloadPanelSettingBtn) {
+        elements.downloadPanelSettingBtn.addEventListener('click', chooseDownloadPath);
+    }
+    if (elements.mediaPanelSettingBtn) {
+        elements.mediaPanelSettingBtn.addEventListener('click', chooseDownloadPath);
     }
 
     if (elements.clearHistoryBtn) {

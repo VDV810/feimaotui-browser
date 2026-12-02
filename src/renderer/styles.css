@@ -690,6 +690,31 @@ body {
     color: var(--text-color);
 }
 
+/* 面板标题栏的小齿轮：一键设置下载/嗅探保存文件夹 */
+.panel-setting {
+    width: 28px;
+    height: 28px;
+    margin-right: 4px;
+    border: none;
+    background: transparent;
+    border-radius: var(--border-radius);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    transition: all 0.2s;
+}
+
+.panel-setting:hover {
+    background: var(--hover-color);
+    color: #1677ff;
+}
+
+.download-panel .panel-header h3 {
+    margin-right: auto;
+}
+
 .panel-content {
     flex: 1;
     overflow-y: auto;
