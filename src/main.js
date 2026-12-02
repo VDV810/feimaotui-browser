@@ -107,6 +107,54 @@ function clearLogs() {
   addLog('INFO', '日志已手动清除');
 }
 
+// ==================== 微信小店专用诊断日志（wxshop.log） ====================
+// 独立成文件：排查"小店打不开/白屏"时只看这一个文件就够了，不用在几十万行运行日志里翻。
+// 记录范围：小店域名的导航/服务器重定向/请求Cookie名/响应状态与Set-Cookie/页面控制台报错/
+// 壳页探测结果/自动登录尝试的每一步。超过3MB自动轮换为 wxshop.old.log。
+let wxShopLogFileWarned = false;
+function wxShopLog(stage, details = '') {
+  try {
+    const timestamp = new Date().toLocaleString('zh-CN');
+    const line = `[${timestamp}] [${stage}] ${details}`;
+    runtimeLogs.push(`[WXSHOP] ${line}`);
+    logSeq++;
+    if (runtimeLogs.length > MAX_LOG_LINES) {
+      runtimeLogs = runtimeLogs.slice(-MAX_LOG_LINES);
+    }
+    const dir = path.join(dataPath, 'logs');
+    try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}
+    const file = path.join(dir, 'wxshop.log');
+    try {
+      const st = fs.statSync(file);
+      if (st.size > 3 * 1024 * 1024) {
+        try { fs.unlinkSync(path.join(dir, 'wxshop.old.log')); } catch (e) {}
+        fs.renameSync(file, path.join(dir, 'wxshop.old.log'));
+      }
+    } catch (e) {}
+    fs.appendFileSync(file, line + '\n');
+  } catch (e) {
+    if (!wxShopLogFileWarned) {
+      wxShopLogFileWarned = true;
+      addLog('WARN', 'WXSHOP日志写入失败', e.message);
+    }
+  }
+}
+
+// 判定一个 URL 是否属于微信小店诊断范围（小店站点本体 + 登录/业务接口 + 小店静态资源域）
+function isWxShopDebugUrl(url) {
+  return typeof url === 'string' && (
+    url.indexOf('store.weixin.qq.com') !== -1 ||
+    url.indexOf('shop-faas') !== -1 ||
+    url.indexOf('mmecnodelogin') !== -1 ||
+    url.indexOf('mmec.wxqcloud.qq.com.cn') !== -1
+  );
+}
+
+// 从 Cookie 头/对象生成"名字=值前6位"的摘要（避免把完整票据写进日志）
+function summarizeCookiePairs(pairs) {
+  return (pairs || []).map(p => p.replace(/=.*$/, m => '=' + String(m.slice(1 + m.indexOf('='))).slice(0, 6) + '…')).join('; ');
+}
+
 // ==================== 微信 Edge CDP 代理 ====================
 // 背景（实测结论，2026-07-26）：
 // 1) 微信4.x本地服务(localhost.weixin.qq.com:14013等)在TLS层校验调用进程，仅放行真实签名的
@@ -2308,6 +2356,15 @@ function setupSessionHandlersForPartition(sess, partitionLabel) {
   // onBeforeRequest: 微信wx-local重定向 + 广告拦截 + 崩溃SDK拦截 + URL级媒体嗅探
   sess.webRequest.onBeforeRequest(filter, (details, callback) => {
     const url = details.url;
+    // 微信小店诊断：记录主帧导航与登录/业务接口请求
+    if (isWxShopDebugUrl(url)) {
+      const isMainOrApi = details.resourceType === 'mainFrame'
+        || url.indexOf('shop-faas') !== -1
+        || url.indexOf('mmecnodelogin') !== -1;
+      if (isMainOrApi) {
+        wxShopLog('请求', `[${label}] ${details.resourceType} ${details.method} ${url.substring(0, 160)}`);
+      }
+    }
     // 跳过已经是 wx-local 协议的请求（防止无限循环）
     if (url.startsWith('wx-local://')) {
       callback({});
@@ -2354,6 +2411,12 @@ function setupSessionHandlersForPartition(sess, partitionLabel) {
   // onBeforeSendHeaders: Range请求媒体嗅探 + 伪装Sec-CH-UA头
   sess.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
     const requestHeaders = details.requestHeaders || {};
+    // 微信小店诊断：记录发给小店的主帧请求带了哪些 Cookie（站点认票据全靠它们）
+    if (details.resourceType === 'mainFrame' && isWxShopDebugUrl(details.url)) {
+      const cookieHeader = requestHeaders.Cookie || requestHeaders.cookie || '';
+      const pairs = cookieHeader ? cookieHeader.split('; ').filter(Boolean) : [];
+      wxShopLog('请求头', `[${label}] ${details.method} ${details.url.substring(0, 120)} | Cookie ${pairs.length}个: ${summarizeCookiePairs(pairs) || '无'}`);
+    }
     const rangeHeader = requestHeaders.Range || requestHeaders.range;
     if (rangeHeader && isLikelyMediaRequest(details.url, requestHeaders)) {
       registerMediaCandidate(details.webContentsId, details.url, {
@@ -2380,6 +2443,14 @@ function setupSessionHandlersForPartition(sess, partitionLabel) {
 
   // onHeadersReceived: Content-Type媒体嗅探
   sess.webRequest.onHeadersReceived(filter, (details, callback) => {
+    // 微信小店诊断：记录响应状态与服务器下发的 Set-Cookie（登录票据是否落下来全看这里）
+    if ((details.resourceType === 'mainFrame'
+        || details.url.indexOf('shop-faas') !== -1
+        || details.url.indexOf('mmecnodelogin') !== -1)
+      && isWxShopDebugUrl(details.url)) {
+      const setCookies = details.responseHeaders['set-cookie'] || details.responseHeaders['Set-Cookie'] || [];
+      wxShopLog('响应头', `[${label}] ${details.statusCode} ${details.url.substring(0, 120)} | Set-Cookie ${setCookies.length}个: ${setCookies.map(s => summarizeCookiePairs([String(s).split(';')[0]])).join('; ') || '无'}`);
+    }
     const ct = details.responseHeaders['content-type'] || details.responseHeaders['Content-Type'];
     const cd = details.responseHeaders['content-disposition'] || details.responseHeaders['Content-Disposition'];
     const cl = details.responseHeaders['content-length'] || details.responseHeaders['Content-Length'];
@@ -2405,6 +2476,14 @@ function setupSessionHandlersForPartition(sess, partitionLabel) {
 
   // onCompleted: chunked响应更新媒体大小 + 后过滤小文件
   sess.webRequest.onCompleted(filter, (details) => {
+    // 微信小店诊断：非200响应与主帧完成都要留痕（403=未登录的标志）
+    if (isWxShopDebugUrl(details.url)
+      && (details.resourceType === 'mainFrame'
+        || details.url.indexOf('shop-faas') !== -1
+        || details.url.indexOf('mmecnodelogin') !== -1
+        || details.statusCode !== 200)) {
+      wxShopLog('请求完成', `[${label}] ${details.statusCode} ${details.method} ${details.url.substring(0, 160)}`);
+    }
     if (details.statusCode !== 200) return;
     const url = details.url;
     const tabId = getTabIdFromWebContents(details.webContentsId);
@@ -2445,6 +2524,18 @@ function setupSessionHandlersForPartition(sess, partitionLabel) {
         // v2.10.0 仅更新大小不存盘（原先每个媒体响应完成都同步写盘 → 浏览视频站必卡）
         addLog('MEDIA', '更新媒体文件大小', `${found.title}: ${actualSize} bytes`);
       }
+    }
+  });
+
+  // onBeforeRedirect/onErrorOccurred：小店导航的重定向链与失败原因（目前没有其他地方注册这两个事件，可安全独占）
+  sess.webRequest.onBeforeRedirect(filter, (details) => {
+    if (isWxShopDebugUrl(details.url)) {
+      wxShopLog('服务器重定向', `[${label}] ${details.statusCode} ${details.method} ${details.url.substring(0, 140)} -> ${String(details.redirectURL || '').substring(0, 140)}`);
+    }
+  });
+  sess.webRequest.onErrorOccurred(filter, (details) => {
+    if (isWxShopDebugUrl(details.url)) {
+      wxShopLog('请求失败', `[${label}] ${details.error} ${details.method} ${details.url.substring(0, 160)}`);
     }
   });
 
@@ -2997,53 +3088,72 @@ function createTab(url = null, options = {}) {
     // 实测唯一能出扫码登录页的入口是 https://store.weixin.qq.com/shop；
     // 但会话里存有失效票据时 /shop 会被弹回壳页，所以先执行站点自己的“退出登录”清理
     // （logout 接口 + 清本域 localStorage/sessionStorage）再进登录页。每标签最多尝试3次防死循环。
+    // 所有探测与动作都会写入 wxshop.log（见 wxShopLog）。
     const isWxShopPage = tab.url.indexOf('store.weixin.qq.com/shop') !== -1;
     const isWxShopLoginEntry = /^https?:\/\/store\.weixin\.qq\.com\/(?:shop\/?)?(?:[?#]|$)/.test(tab.url);
     const wxShopTry = tab.wxShopLoginAttempts || 0;
+    if (isWxShopPage) {
+      wxShopLog('加载完成', `${isWxShopLoginEntry ? '登录入口' : '业务页'} ${tab.url} | 已尝试${wxShopTry}/3`);
+    }
     if (isWxShopPage && !isWxShopLoginEntry && wxShopTry < 3
       && Date.now() - (tab.wxShopLoginAttemptAt || 0) > 5000) {
       const probeWxShop = () => view.webContents.executeJavaScript(
-        `(() => { const b = document.body; const t = b ? (b.innerText || '') : ''; return { timeout: t.indexOf('登录超时') !== -1, len: t.trim().length, nodes: b ? b.querySelectorAll('*').length : 0, text: t.trim().slice(0, 50) }; })()`
+        `(() => { const b = document.body; const t = b ? (b.innerText || '') : ''; return { timeout: t.indexOf('登录超时') !== -1, len: t.trim().length, nodes: b ? b.querySelectorAll('*').length : 0, imgs: b ? b.querySelectorAll('img').length : 0, iframes: document.querySelectorAll('iframe').length, htmlLen: document.documentElement.outerHTML.length, text: t.trim().slice(0, 300) }; })()`
       );
-      // 壳页特征：明说登录超时，或正文文字和节点数都极少（正常登录后的后台页面节点数以千计）
-      const isWxShopDeadPage = (r) => !!r && (r.timeout || (r.len < 120 && r.nodes < 250));
+      // 壳页特征：明说登录超时，或"文字少 + 节点少 + 无图片无 iframe"
+      // （正常登录后的后台页面节点数以千计；二维码登录页本身有二维码图且属于入口，不会进这里）
+      const isWxShopDeadPage = (r) => !!r && (r.timeout || (r.len < 400 && r.nodes < 600 && r.imgs === 0 && r.iframes === 0));
       probeWxShop()
         .then((first) => {
+          wxShopLog('壳页探测1', `${tab.url} | ${JSON.stringify(first)}`);
           if (!isWxShopDeadPage(first)) return;
-          addLog('TAB', '微信小店疑似壳页，二次确认', `${first.len}字/${first.nodes}节点 | ${first.text}`);
           // 二次确认，避开页面渲染中的瞬时空白
           setTimeout(() => {
             if (view.webContents.isDestroyed() || wxShopTry !== (tab.wxShopLoginAttempts || 0)) return;
             probeWxShop()
               .then((second) => {
+                wxShopLog('壳页探测2', `${view.webContents.getURL().substring(0, 120)} | ${JSON.stringify(second)}`);
                 if (!isWxShopDeadPage(second) || view.webContents.isDestroyed()) return;
                 tab.wxShopLoginAttempts = wxShopTry + 1;
                 tab.wxShopLoginAttemptAt = Date.now();
+                // 快照当前会话里的 qq.com/weixin 域 Cookie 名（找出让站点误判"已登录"的票据）
+                Promise.resolve(view.webContents.session.cookies.get({}))
+                  .then((all) => {
+                    const rel = all.filter((c) => (c.domain || '').indexOf('qq.com') !== -1 || (c.domain || '').indexOf('weixin') !== -1);
+                    wxShopLog('尝试前Cookie', `第${tab.wxShopLoginAttempts}次 | ${rel.map(c => `${c.domain}|${c.name}=${String(c.value).slice(0, 6)}…${c.expirationDate ? '持久' : '会话'}`).join(' ; ') || '无'}`);
+                  })
+                  .catch(() => {});
                 addLog('TAB', '微信小店壳页，重置登录态后进扫码登录页', `第${tab.wxShopLoginAttempts}次 | ${second.len}字/${second.nodes}节点 | ${tab.url}`);
-                // 站点自己的“登录”按钮走的就是 logout 接口 → 扫码页，这里原样复刻
+                // 站点自己的“登录”按钮走的就是 logout 接口 → 扫码页，这里原样复刻，并记录结果
                 view.webContents.executeJavaScript(
-                  `(async () => { try { await fetch('/shop-faas/mmecnodelogin/logout?token=&lang=zh_CN', { method: 'POST', credentials: 'include' }); } catch (e) {} try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} return true; })()`
-                ).catch(() => null).then(() => {
+                  `(async () => { const out = { logout: '未发', lsKeys: [], ssKeys: [] }; try { const r = await fetch('/shop-faas/mmecnodelogin/logout?token=&lang=zh_CN', { method: 'POST', credentials: 'include' }); out.logout = r.status; } catch (e) { out.logout = 'ERR:' + e.message; } try { out.lsKeys = Object.keys(localStorage); out.ssKeys = Object.keys(sessionStorage); } catch (e) {} try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} return out; })()`
+                ).then((res) => {
+                  wxShopLog('重置登录态', `第${tab.wxShopLoginAttempts}次 | logout=${res && res.logout} | localStorage键[${(res && res.lsKeys || []).join(',')}|${(res && res.ssKeys || []).length}个session] 已清空`);
+                }).catch((e) => {
+                  wxShopLog('重置登录态', `第${tab.wxShopLoginAttempts}次 | 执行失败: ${e.message}`);
+                }).then(() => {
                   // 第3次（最后一次）仍失败，说明可能是 store 域的失效 Cookie 在作怪，
                   // 只清 host 为 store.weixin.qq.com 的 Cookie（不动 .weixin.qq.com，避免登出公众号平台等其他微信服务）
                   const clearShopCookies = (tab.wxShopLoginAttempts >= 3)
                     ? Promise.resolve(view.webContents.session.cookies.get({})).then((all) => Promise.all(all
                         .filter((c) => c.domain === 'store.weixin.qq.com')
                         .map((c) => view.webContents.session.cookies.remove({ url: 'https://store.weixin.qq.com' + (c.path || '/'), name: c.name }).catch(() => {}))))
+                      .then((removed) => { wxShopLog('清小店Cookie', `已删除 ${Array.isArray(removed) ? removed.filter(Boolean).length : '?'} 条 store.weixin.qq.com 域 Cookie`); })
                     : Promise.resolve();
                   clearShopCookies.catch(() => {}).then(() => {
                     setTimeout(() => {
                       if (!view.webContents.isDestroyed()) {
-                        view.webContents.loadURL('https://store.weixin.qq.com/shop').catch(() => {});
+                        wxShopLog('前往登录页', `第${tab.wxShopLoginAttempts}次 -> https://store.weixin.qq.com/shop`);
+                        view.webContents.loadURL('https://store.weixin.qq.com/shop').catch((e) => wxShopLog('前往登录页失败', e.message));
                       }
                     }, 300);
                   });
                 });
               })
-              .catch(() => {});
+              .catch((e) => wxShopLog('壳页探测2失败', e.message));
           }, 1200);
         })
-        .catch(() => {});
+        .catch((e) => wxShopLog('壳页探测1失败', e.message));
     }
     notifyTabUpdate(tabId, { title: tab.title, url: tab.url });
     addToHistory(tab.url, tab.title);
@@ -3198,6 +3308,22 @@ function createTab(url = null, options = {}) {
     if (level >= 2 || (typeof message === 'string' && (message.indexOf('[WX') !== -1 || message.indexOf('[CLOSE') !== -1))) {
       addLog('CONSOLE', `[${['debug','log','warn','error'][level] || '?'}]`, `${message} (${sourceId}:${line})`);
     }
+    // 微信小店诊断：小店页面自己的报错/警告镜像到专用日志
+    if (level >= 2 && (isWxShopDebugUrl(String(sourceId || '')) || isWxShopDebugUrl(String(tab.url || '')))) {
+      wxShopLog('页面报错', `${message} (${String(sourceId || '').substring(0, 100)}:${line})`);
+    }
+  });
+
+  // 微信小店诊断：服务器重定向与最终落地地址
+  view.webContents.on('did-redirect-navigation', (event, url, isInPlace, isMainFrame) => {
+    if (isMainFrame && isWxShopDebugUrl(url)) {
+      wxShopLog('服务器重定向', `${url.substring(0, 160)}`);
+    }
+  });
+  view.webContents.on('did-navigate', (event, url) => {
+    if (isWxShopDebugUrl(url)) {
+      wxShopLog('导航落地', url.substring(0, 160));
+    }
   });
 
   view.webContents.on('page-title-updated', (event, title) => {
@@ -3248,6 +3374,11 @@ function createTab(url = null, options = {}) {
       return;
     }
     addLog('NAV', 'did-start-navigation', `url=${url} isMainFrame=${isMainFrame}`);
+
+    // 微信小店诊断：主帧导航开始（含页内路由）
+    if (isMainFrame && isWxShopDebugUrl(url)) {
+      wxShopLog('导航开始', `${isInPlace ? '页内' : '全新'} ${url.substring(0, 160)}`);
+    }
 
     // 在主帧导航开始时注入浏览器伪装代码，确保网页脚本运行前环境已伪装
     if (isMainFrame) {
