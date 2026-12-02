@@ -2992,46 +2992,52 @@ function createTab(url = null, options = {}) {
     tab.title = view.webContents.getTitle() || tab.url;
     tab.url = view.webContents.getURL();
     addLog('TAB', '页面加载完成', `${tab.title} | ${tab.url}`);
-    // 微信小店后台：未登录时站点会停在“登录超时”死页（/shop/login 及各类业务页）或纯空白壳页，
-    // 自动前往扫码登录页 https://store.weixin.qq.com/shop（实测该地址稳定出二维码，其余入口都是死页）。
+    // 微信小店后台：未登录/登录失效时，站点把业务页渲染成只剩页头的空白壳页
+    // （/shop/promotion/、/shop/home、/shop/login 全是壳，壳内文字被样式隐藏，肉眼看就是白屏）。
+    // 实测唯一能出扫码登录页的入口是 https://store.weixin.qq.com/shop；
+    // 但会话里存有失效票据时 /shop 会被弹回壳页，所以先执行站点自己的“退出登录”清理
+    // （logout 接口 + 清本域 localStorage/sessionStorage）再进登录页。每标签最多尝试3次防死循环。
     const isWxShopPage = tab.url.indexOf('store.weixin.qq.com/shop') !== -1;
-    const isWxShopLoginPage = /^https?:\/\/store\.weixin\.qq\.com\/shop\/?(?:[?#]|$)/.test(tab.url);
-    if (isWxShopPage && !isWxShopLoginPage && !tab.wxShopAutoLoginJumped) {
+    const isWxShopLoginEntry = /^https?:\/\/store\.weixin\.qq\.com\/(?:shop\/?)?(?:[?#]|$)/.test(tab.url);
+    const wxShopTry = tab.wxShopLoginAttempts || 0;
+    if (isWxShopPage && !isWxShopLoginEntry && wxShopTry < 3
+      && Date.now() - (tab.wxShopLoginAttemptAt || 0) > 5000) {
       const probeWxShop = () => view.webContents.executeJavaScript(
-        `(() => { const t = document.body ? (document.body.innerText || '') : ''; return { timeout: t.indexOf('登录超时') !== -1, len: t.trim().length, text: t.trim().slice(0, 60) }; })()`
+        `(() => { const b = document.body; const t = b ? (b.innerText || '') : ''; return { timeout: t.indexOf('登录超时') !== -1, len: t.trim().length, nodes: b ? b.querySelectorAll('*').length : 0, text: t.trim().slice(0, 50) }; })()`
       );
-      const isWxShopDeadPage = (r) => !!r && (r.timeout || r.len < 30);
+      // 壳页特征：明说登录超时，或正文文字和节点数都极少（正常登录后的后台页面节点数以千计）
+      const isWxShopDeadPage = (r) => !!r && (r.timeout || (r.len < 120 && r.nodes < 250));
       probeWxShop()
         .then((first) => {
           if (!isWxShopDeadPage(first)) return;
-          addLog('TAB', '微信小店疑似未登录壳页，二次确认', `${first.len}字 | ${first.text}`);
+          addLog('TAB', '微信小店疑似壳页，二次确认', `${first.len}字/${first.nodes}节点 | ${first.text}`);
           // 二次确认，避开页面渲染中的瞬时空白
           setTimeout(() => {
-            if (view.webContents.isDestroyed() || tab.wxShopAutoLoginJumped) return;
+            if (view.webContents.isDestroyed() || wxShopTry !== (tab.wxShopLoginAttempts || 0)) return;
             probeWxShop()
               .then((second) => {
-                if (!isWxShopDeadPage(second) || view.webContents.isDestroyed() || tab.wxShopAutoLoginJumped) return;
-                tab.wxShopAutoLoginJumped = true;
-                addLog('TAB', '微信小店未登录，自动前往扫码登录页', tab.url);
-                // 优先点站点自己的“登录”链接：它会先清掉失效 token 再进扫码页
+                if (!isWxShopDeadPage(second) || view.webContents.isDestroyed()) return;
+                tab.wxShopLoginAttempts = wxShopTry + 1;
+                tab.wxShopLoginAttemptAt = Date.now();
+                addLog('TAB', '微信小店壳页，重置登录态后进扫码登录页', `第${tab.wxShopLoginAttempts}次 | ${second.len}字/${second.nodes}节点 | ${tab.url}`);
+                // 站点自己的“登录”按钮走的就是 logout 接口 → 扫码页，这里原样复刻
                 view.webContents.executeJavaScript(
-                  `(() => { const el = Array.from(document.querySelectorAll('a,button,span')).find(n => n.children.length === 0 && (n.textContent || '').trim() === '登录'); if (!el) return false; el.click(); return true; })()`
-                ).then((clicked) => {
-                  if (view.webContents.isDestroyed()) return;
-                  if (!clicked) {
-                    view.webContents.loadURL('https://store.weixin.qq.com/shop');
-                    return;
-                  }
-                  // 点了但没有跳走时，直接导航兜底
-                  setTimeout(() => {
-                    if (view.webContents.isDestroyed()) return;
-                    if (view.webContents.getURL().indexOf('store.weixin.qq.com/shop?') === -1) {
-                      addLog('TAB', '微信小店登录链接未跳转，改为直接打开扫码登录页', view.webContents.getURL());
-                      view.webContents.loadURL('https://store.weixin.qq.com/shop');
-                    }
-                  }, 2500);
-                }).catch(() => {
-                  if (!view.webContents.isDestroyed()) view.webContents.loadURL('https://store.weixin.qq.com/shop');
+                  `(async () => { try { await fetch('/shop-faas/mmecnodelogin/logout?token=&lang=zh_CN', { method: 'POST', credentials: 'include' }); } catch (e) {} try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} return true; })()`
+                ).catch(() => null).then(() => {
+                  // 第3次（最后一次）仍失败，说明可能是 store 域的失效 Cookie 在作怪，
+                  // 只清 host 为 store.weixin.qq.com 的 Cookie（不动 .weixin.qq.com，避免登出公众号平台等其他微信服务）
+                  const clearShopCookies = (tab.wxShopLoginAttempts >= 3)
+                    ? Promise.resolve(view.webContents.session.cookies.get({})).then((all) => Promise.all(all
+                        .filter((c) => c.domain === 'store.weixin.qq.com')
+                        .map((c) => view.webContents.session.cookies.remove({ url: 'https://store.weixin.qq.com' + (c.path || '/'), name: c.name }).catch(() => {}))))
+                    : Promise.resolve();
+                  clearShopCookies.catch(() => {}).then(() => {
+                    setTimeout(() => {
+                      if (!view.webContents.isDestroyed()) {
+                        view.webContents.loadURL('https://store.weixin.qq.com/shop').catch(() => {});
+                      }
+                    }, 300);
+                  });
                 });
               })
               .catch(() => {});
