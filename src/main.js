@@ -304,9 +304,55 @@ async function netLogDrainAll(wc) {
   }
 }
 
+// 第三条通道：CDP Network 域。
+// 页面钩子抓不到的情况（用 Request 对象发起 fetch 拿不到 body、请求在 Service Worker/worker 里发、
+// 子 frame 钩子注入失败）在这里兜底：requestWillBeSent 带 postData，responseReceived + loadingFinished
+// 取 JSON/text 返回体。只对白名单域名挂，离开页面即销毁。
+const netLogCdps = new Set();
+const netLogCdpWatch = new Map();
+function installNetLogCdp(wc) {
+  if (!wc || wc.isDestroyed() || netLogCdps.has(wc.id)) return;
+  try { wc.debugger.attach('1.3'); } catch (e) { return; }
+  netLogCdps.add(wc.id);
+  try { wc.debugger.sendCommand('Network.enable', { maxPostDataSize: 65536 }).catch(() => {}); } catch (e) {}
+  wc.debugger.on('message', async (event, method, params) => {
+    try {
+      if (method === 'Network.requestWillBeSent') {
+        const r = params.request || {};
+        if (!isNetLogUrl(r.url)) return;
+        if (r.postData) {
+          netLog('CDP-REQ', `${r.method} ${String(r.url).substring(0, 300)} | 请求:${String(r.postData).substring(0, 2500)}`);
+        }
+      } else if (method === 'Network.responseReceived') {
+        const resp = params.response || {};
+        if (!isNetLogUrl(resp.url)) return;
+        if (!/json|text\/plain/i.test(resp.mimeType || '')) return;
+        if (netLogCdpWatch.size > 300) netLogCdpWatch.clear();
+        netLogCdpWatch.set(params.requestId, resp.url);
+      } else if (method === 'Network.loadingFinished') {
+        const url = netLogCdpWatch.get(params.requestId);
+        if (!url) return;
+        netLogCdpWatch.delete(params.requestId);
+        const body = await wc.debugger.sendCommand('Network.getResponseBody', { requestId: params.requestId });
+        if (body && body.body) {
+          const txt = body.base64Encoded ? `(base64 ${body.body.length}B)` : String(body.body).substring(0, 4000);
+          netLog('CDP-RES', `${String(url).substring(0, 300)} | 返回:${txt}`);
+        }
+      }
+    } catch (e) {}
+  });
+  try {
+    wc.once('destroyed', () => {
+      netLogCdps.delete(wc.id);
+      try { wc.debugger.detach(); } catch (e) {}
+    });
+  } catch (e) {}
+}
+
 function installNetLogHook(wc) {
   if (!wc || wc.isDestroyed()) return;
   try { wc.executeJavaScript(NETLOG_HOOK_JS, true).catch(() => {}); } catch (e) {}
+  installNetLogCdp(wc);
   if (netLogTimers.has(wc.id)) return;
   const timer = setInterval(() => {
     if (wc.isDestroyed()) { clearInterval(timer); netLogTimers.delete(wc.id); return; }
