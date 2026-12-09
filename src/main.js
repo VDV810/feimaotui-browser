@@ -146,7 +146,7 @@ function wxShopLog(stage, details = '') {
 //   ① 元数据（session.webRequest）：所有白名单域名的请求/完成状态，二进制上传下载也看得到；
 //   ② 接口返回体（页面内 fetch/XHR 钩子）：只抓 json/text，单条截断，定位接口参数与返回字段。
 // 只对下列域名生效，日常浏览零影响；超过 8MB 自动轮换为 netlog.old.log。
-const NETLOG_DOMAINS = ['meitu.com', 'meitudata.com'];
+const NETLOG_DOMAINS = ['meitu.com', 'meitudata.com', 'designkit.cn'];
 let netLogFileWarned = false;
 
 function isNetLogUrl(url) {
@@ -246,30 +246,74 @@ const NETLOG_HOOK_JS = `(function () {
       return send.apply(this, arguments);
     };
   }
+  // sendBeacon（离页上报/埋点常用）
+  if (navigator.sendBeacon) {
+    var ob = navigator.sendBeacon.bind(navigator);
+    navigator.sendBeacon = function (u, d) {
+      try { push({ t: 'beacon', u: String(u), m: 'POST', q: (typeof d === 'string') ? clip(d, 800) : '[' + Object.prototype.toString.call(d) + ']' }); } catch (e) {}
+      return ob(u, d);
+    };
+  }
+  // WebSocket：记录连接与收到的文本帧（进度/任务推送常走这里）
+  var WS = window.WebSocket;
+  if (WS) {
+    var WSF = function (url, protos) {
+      var w = protos ? new WS(url, protos) : new WS(url);
+      try {
+        push({ t: 'ws-open', u: String(url), m: 'WS', s: '' });
+        w.addEventListener('message', function (ev) {
+          var d = ev && ev.data;
+          var txt = (typeof d === 'string') ? clip(d, 1500) : '[' + Object.prototype.toString.call(d) + ']';
+          push({ t: 'ws-msg', u: String(url), m: 'WS', r: txt });
+        });
+      } catch (e) {}
+      return w;
+    };
+    WSF.prototype = WS.prototype;
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (k) { try { WSF[k] = WS[k]; } catch (e) {} });
+    window.WebSocket = WSF;
+  }
   return 'ok';
 })()`;
 
-// 给一个网页装钩子 + 起定时取走缓存（同一 webContents 只装一次）
+// 把页面钩子收集到的记录写进 netlog.log
+function netLogWriteRows(rows) {
+  if (!Array.isArray(rows)) return;
+  for (const r of rows) {
+    if (!r || !isNetLogUrl(r.u)) continue;
+    const status = (r.s === undefined || r.s === null || r.s === '') ? (r.e || '') : r.s;
+    const q = r.q ? ' | 请求:' + r.q : '';
+    const body = r.r ? ' | 返回:' + r.r : '';
+    const ms = r.ms ? ' | ' + r.ms + 'ms' : '';
+    netLog('API', `${r.t} ${r.m || ''} ${status} ${String(r.u).substring(0, 400)}${q}${body}${ms}`);
+  }
+}
+
+// 给一个网页（含全部子 frame，编辑器类站点常在 iframe 里发接口）装钩子 + 定时取走缓存
 const netLogTimers = new Map();
+async function netLogDrainAll(wc) {
+  if (!wc || wc.isDestroyed()) return;
+  let frames = [];
+  try { frames = wc.mainFrame.framesInSubtree; } catch (e) { frames = []; }
+  for (const f of frames) {
+    try { await f.executeJavaScript(NETLOG_HOOK_JS, true); } catch (e) {}
+    try {
+      const rows = await f.executeJavaScript('(window.__netlog ? window.__netlog.splice(0, 300) : [])', true);
+      netLogWriteRows(rows);
+    } catch (e) {}
+  }
+}
+
 function installNetLogHook(wc) {
   if (!wc || wc.isDestroyed()) return;
-  try {
-    wc.executeJavaScript(NETLOG_HOOK_JS, true).catch(() => {});
-  } catch (e) {}
+  try { wc.executeJavaScript(NETLOG_HOOK_JS, true).catch(() => {}); } catch (e) {}
   if (netLogTimers.has(wc.id)) return;
-  const timer = setInterval(async () => {
+  const timer = setInterval(() => {
     if (wc.isDestroyed()) { clearInterval(timer); netLogTimers.delete(wc.id); return; }
-    try {
-      const rows = await wc.executeJavaScript('(window.__netlog ? window.__netlog.splice(0, 300) : [])', true);
-      if (!Array.isArray(rows) || !rows.length) return;
-      for (const r of rows) {
-        if (!r || !isNetLogUrl(r.u)) continue;
-        netLog('API', `${r.t} ${r.m || ''} ${r.s || r.e || ''} ${String(r.u).substring(0, 400)}`
-          + `${r.q ? ' | 请求:' + r.q : ''}${r.r ? ' | 返回:' + r.r : ''}${r.ms ? ' | ' + r.ms + 'ms' : ''}`);
-      }
-    } catch (e) {}
-  }, 2000);
+    netLogDrainAll(wc).catch(() => {});
+  }, 2500);
   netLogTimers.set(wc.id, timer);
+  netLogDrainAll(wc).catch(() => {});
 }
 
 // 判定一个 URL 是否属于微信小店诊断范围（小店站点本体 + 登录/业务接口 + 小店静态资源域）
