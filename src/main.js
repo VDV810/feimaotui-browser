@@ -140,6 +140,138 @@ function wxShopLog(stage, details = '') {
   }
 }
 
+// ==================== 第三方站点网络抓包（netlog.log） ====================
+// 用途：排查"某个网页的功能到底调了什么接口、返回了什么"（如美图设计室的视频去水印）。
+// 双层记录：
+//   ① 元数据（session.webRequest）：所有白名单域名的请求/完成状态，二进制上传下载也看得到；
+//   ② 接口返回体（页面内 fetch/XHR 钩子）：只抓 json/text，单条截断，定位接口参数与返回字段。
+// 只对下列域名生效，日常浏览零影响；超过 8MB 自动轮换为 netlog.old.log。
+const NETLOG_DOMAINS = ['meitu.com', 'meitudata.com'];
+let netLogFileWarned = false;
+
+function isNetLogUrl(url) {
+  if (typeof url !== 'string') return false;
+  try {
+    return NETLOG_DOMAINS.some(d => url.indexOf(d) !== -1);
+  } catch (e) { return false; }
+}
+
+function netLog(stage, details = '') {
+  try {
+    const timestamp = new Date().toLocaleString('zh-CN');
+    const line = `[${timestamp}] [${stage}] ${details}`;
+    runtimeLogs.push(`[NETLOG] ${line}`);
+    logSeq++;
+    if (runtimeLogs.length > MAX_LOG_LINES) runtimeLogs = runtimeLogs.slice(-MAX_LOG_LINES);
+    const dir = path.join(dataPath, 'logs');
+    try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}
+    const file = path.join(dir, 'netlog.log');
+    try {
+      const st = fs.statSync(file);
+      if (st.size > 8 * 1024 * 1024) {
+        try { fs.unlinkSync(path.join(dir, 'netlog.old.log')); } catch (e) {}
+        fs.renameSync(file, path.join(dir, 'netlog.old.log'));
+      }
+    } catch (e) {}
+    fs.appendFileSync(file, line + '\n');
+  } catch (e) {
+    if (!netLogFileWarned) {
+      netLogFileWarned = true;
+      addLog('WARN', 'NETLOG日志写入失败', e.message);
+    }
+  }
+}
+
+// 页面内钩子：包装 fetch / XHR，把 url、method、请求体摘要、状态码、返回体(截断)缓存在 window.__netlog。
+// 由主进程定时取走写盘。脚本是字符串，因为要在页面主世界执行（页面代码才能被包到）。
+const NETLOG_HOOK_JS = `(function () {
+  if (window.__netlogInstalled) return 'exists';
+  window.__netlogInstalled = true;
+  window.__netlog = window.__netlog || [];
+  var push = function (o) { try { if (window.__netlog.length < 3000) window.__netlog.push(o); } catch (e) {} };
+  var clip = function (s, n) {
+    try { s = (typeof s === 'string') ? s : JSON.stringify(s); } catch (e) { return ''; }
+    if (!s) return '';
+    return s.length > n ? s.slice(0, n) + '…(' + s.length + ')' : s;
+  };
+  var of = window.fetch;
+  if (of) {
+    window.fetch = function (input, init) {
+      var url = (typeof input === 'string') ? input : ((input && input.url) || '');
+      var method = (init && init.method) || (input && input.method) || 'GET';
+      var body = '';
+      try {
+        if (init && init.body) {
+          if (typeof init.body === 'string') body = clip(init.body, 1500);
+          else if (window.FormData && init.body instanceof window.FormData) {
+            var ks = []; init.body.forEach(function (v, k) { ks.push(k + (v && v.size ? ':' + v.size + 'B' : '')); });
+            body = 'FormData{' + ks.slice(0, 30).join(',') + '}';
+          } else if (init.body.type) body = '[' + init.body.type + ',' + (init.body.size || 0) + 'B]';
+          else body = Object.prototype.toString.call(init.body);
+        }
+      } catch (e) {}
+      var t0 = Date.now();
+      return of.apply(this, arguments).then(function (r) {
+        try {
+          var ct = r.headers.get('content-type') || '';
+          if (/json|text|xml/i.test(ct)) {
+            r.clone().text().then(function (t) {
+              push({ t: 'fetch', u: url, m: method, s: r.status, q: body, r: clip(t, 4000), ms: Date.now() - t0 });
+            }).catch(function () {});
+          } else {
+            push({ t: 'fetch', u: url, m: method, s: r.status, q: body, r: '[' + ct + ']', ms: Date.now() - t0 });
+          }
+        } catch (e) {}
+        return r;
+      }, function (e) { push({ t: 'fetch', u: url, m: method, e: String(e) }); throw e; });
+    };
+  }
+  var X = window.XMLHttpRequest;
+  if (X) {
+    var open = X.prototype.open, send = X.prototype.send;
+    X.prototype.open = function (m, u) { this.__nl = { m: m, u: String(u) }; return open.apply(this, arguments); };
+    X.prototype.send = function (b) {
+      var rec = this.__nl || {}; var q = ''; var self = this; var t0 = Date.now();
+      try {
+        if (typeof b === 'string') q = clip(b, 1500);
+        else if (b && window.FormData && b instanceof window.FormData) {
+          var ks = []; b.forEach(function (v, k) { ks.push(k); }); q = 'FormData{' + ks.slice(0, 30).join(',') + '}';
+        } else if (b) q = Object.prototype.toString.call(b);
+      } catch (e) {}
+      this.addEventListener('load', function () {
+        var r = '';
+        try { if (/json|text|xml/i.test(self.getResponseHeader('content-type') || '')) r = clip(self.responseText, 4000); } catch (e) {}
+        push({ t: 'xhr', u: rec.u, m: rec.m, s: self.status, q: q, r: r, ms: Date.now() - t0 });
+      });
+      return send.apply(this, arguments);
+    };
+  }
+  return 'ok';
+})()`;
+
+// 给一个网页装钩子 + 起定时取走缓存（同一 webContents 只装一次）
+const netLogTimers = new Map();
+function installNetLogHook(wc) {
+  if (!wc || wc.isDestroyed()) return;
+  try {
+    wc.executeJavaScript(NETLOG_HOOK_JS, true).catch(() => {});
+  } catch (e) {}
+  if (netLogTimers.has(wc.id)) return;
+  const timer = setInterval(async () => {
+    if (wc.isDestroyed()) { clearInterval(timer); netLogTimers.delete(wc.id); return; }
+    try {
+      const rows = await wc.executeJavaScript('(window.__netlog ? window.__netlog.splice(0, 300) : [])', true);
+      if (!Array.isArray(rows) || !rows.length) return;
+      for (const r of rows) {
+        if (!r || !isNetLogUrl(r.u)) continue;
+        netLog('API', `${r.t} ${r.m || ''} ${r.s || r.e || ''} ${String(r.u).substring(0, 400)}`
+          + `${r.q ? ' | 请求:' + r.q : ''}${r.r ? ' | 返回:' + r.r : ''}${r.ms ? ' | ' + r.ms + 'ms' : ''}`);
+      }
+    } catch (e) {}
+  }, 2000);
+  netLogTimers.set(wc.id, timer);
+}
+
 // 判定一个 URL 是否属于微信小店诊断范围（小店站点本体 + 登录/业务接口 + 小店静态资源域）
 function isWxShopDebugUrl(url) {
   return typeof url === 'string' && (
@@ -2367,6 +2499,10 @@ function setupSessionHandlersForPartition(sess, partitionLabel) {
   // onBeforeRequest: 微信wx-local重定向 + 广告拦截 + 崩溃SDK拦截 + URL级媒体嗅探
   sess.webRequest.onBeforeRequest(filter, (details, callback) => {
     const url = details.url;
+    // 第三方抓包：白名单域名的每一个请求（含上传/轮询/资源）都留痕
+    if (isNetLogUrl(url)) {
+      netLog('REQ', `[${label}] ${details.resourceType} ${details.method} ${url.substring(0, 400)}`);
+    }
     // 微信小店诊断：记录主帧导航与登录/业务接口请求
     if (isWxShopDebugUrl(url)) {
       const isMainOrApi = details.resourceType === 'mainFrame'
@@ -2491,6 +2627,16 @@ function setupSessionHandlersForPartition(sess, partitionLabel) {
 
   // onCompleted: chunked响应更新媒体大小 + 后过滤小文件
   sess.webRequest.onCompleted(filter, (details) => {
+    // 第三方抓包：只记白名单域名的完成状态（含二进制上传/下载的大小与类型）
+    if (isNetLogUrl(details.url)) {
+      let cl = '';
+      try {
+        const h = details.responseHeaders || {};
+        const v = h['content-length'] || h['Content-Length'];
+        if (v && v[0]) cl = ' ' + v[0] + 'B';
+      } catch (e) {}
+      netLog('RES', `[${label}] ${details.statusCode} ${details.method} ${details.mimeType || ''}${cl}${details.fromCache ? ' cache' : ''} ${details.url.substring(0, 400)}`);
+    }
     // 微信小店诊断：非200响应与主帧完成都要留痕（403=未登录的标志）
     if (isWxShopDebugUrl(details.url)
       && (details.resourceType === 'mainFrame'
@@ -3077,6 +3223,9 @@ function createTab(url = null, options = {}) {
   // 必须在这里同步 tab.url 并防抖保存，否则直接关机后会话恢复的是旧 URL
   view.webContents.on('did-navigate-in-page', (event, url, isMainFrame) => {
     if (!isMainFrame || !url || url === 'about:blank') return;
+    try {
+      if (isNetLogUrl(url)) installNetLogHook(view.webContents);
+    } catch (e) {}
     if (tab.url !== url) {
       tab.url = url;
       tab.canGoBack = view.webContents.canGoBack();
@@ -3090,6 +3239,10 @@ function createTab(url = null, options = {}) {
   // v1.5.1: dom-ready 早期兜底注入标记规则CSS（比 did-finish-load 提前一整个渲染阶段）
   // 链路: preload document_start 首帧注入(最早) → dom-ready insertCSS → did-finish-load insertCSS(最后)
   view.webContents.on('dom-ready', () => {
+    // 第三方抓包：白名单站点在页面脚本跑起来之前装上接口钩子
+    try {
+      if (isNetLogUrl(view.webContents.getURL())) installNetLogHook(view.webContents);
+    } catch (e) {}
     try {
       const adCss = buildAdblockCss();
       if (adCss) {
