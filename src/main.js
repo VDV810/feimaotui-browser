@@ -1097,7 +1097,7 @@ function createMainWindow() {
     height: 800,
     minWidth: 800,
     minHeight: 600,
-    title: '飞毛腿浏览器（BY:老南）',
+    title: '飞毛腿浏览器',
     icon: path.join(__dirname, '../build/icon.png'),
     // Windows 使用原生标题栏
     frame: true,
